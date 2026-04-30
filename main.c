@@ -3,6 +3,8 @@
 #include "train.h"
 #include "sim.h"
 #include "draw.h"
+#include "teacher.h"
+#include "genetic.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -19,20 +21,25 @@ EntityList* dangers;
 TrailQueue* trail;
 PositionStack* undo_stack;
 NeuralNetwork* nn;
+GeneticPopulation* population;
 int epochs_trained = 0;
 double current_error = 0.0;
 int frames_since_start = 0;
+int learning_mode = LEARNING_BACKPROP;
 
 // Estado da UI
 int target_inputs = 4; // Múltiplos de 4
 int target_layers = 2;
 int target_neurons = 8;
+int target_population = GENETIC_DEFAULT_POPULATION;
 float target_speed = 4.0f;
 float target_lr = 0.005f;
 
 // Inicialização
 void InitSimulation() {
     srand((unsigned int)time(NULL));
+    target_inputs = TEACHER_INPUTS;
+    target_lr = 0.020f;
 
     robot.position = (Vector2D){ SIM_AREA_WIDTH / 2, SCREEN_HEIGHT / 2 };
     robot.velocity = (Vector2D){ 0, 0 };
@@ -44,9 +51,9 @@ void InitSimulation() {
     trail = create_queue(100);
     undo_stack = create_stack();
 
-    // 4 Entradas, 2 Ocultas, 1 SAÍDA (Volante)
-    int architecture[] = {4, 8, 8, 1}; 
+    int architecture[] = {TEACHER_INPUTS, 8, 8, TEACHER_OUTPUTS};
     nn = nn_create(4, architecture);
+    population = genetic_create(target_population, 4, architecture);
 }
 
 // Limpeza
@@ -56,6 +63,7 @@ void CloseSimulation() {
     free_queue(trail);
     free_stack(undo_stack);
     nn_free(nn);
+    genetic_free(population);
 }
 
 // Normaliza diferenca de angulo para o intervalo [-PI, PI]
@@ -65,180 +73,118 @@ float normalize_angle(float angle) {
     return angle;
 }
 
-static void add_unit_force(float* x, float* y, float dx, float dy, float weight) {
-    float dist = sqrt(dx * dx + dy * dy);
-    if (dist <= 0.001f) return;
-
-    *x += (dx / dist) * weight;
-    *y += (dy / dist) * weight;
+static float random_float(float min, float max) {
+    return min + ((float)rand() / (float)RAND_MAX) * (max - min);
 }
 
-static double calculate_expected_steer(NodeEntity** closest_foods, int num_foods, NodeEntity** closest_dangers, int num_dangers) {
-    float desired_x = 0.0f;
-    float desired_y = 0.0f;
+static void apply_inertia_movement(Robot* bot, double out_x, double out_y, float max_speed) {
+    float acceleration = 0.35f;
+    float friction = 0.96f;
+    float ax = ((float)out_x * 2.0f - 1.0f) * acceleration;
+    float ay = ((float)out_y * 2.0f - 1.0f) * acceleration;
 
-    if (num_foods > 0 && closest_foods[0]) {
-        float dx = closest_foods[0]->position.x - robot.position.x;
-        float dy = closest_foods[0]->position.y - robot.position.y;
-        add_unit_force(&desired_x, &desired_y, dx, dy, 1.0f);
+    bot->velocity.x = (bot->velocity.x + ax) * friction;
+    bot->velocity.y = (bot->velocity.y + ay) * friction;
+
+    float speed = sqrt(bot->velocity.x * bot->velocity.x + bot->velocity.y * bot->velocity.y);
+    if (speed > max_speed) {
+        bot->velocity.x = (bot->velocity.x / speed) * max_speed;
+        bot->velocity.y = (bot->velocity.y / speed) * max_speed;
+        speed = max_speed;
     }
 
-    for (int i = 0; i < num_dangers; i++) {
-        if (!closest_dangers[i]) continue;
+    if (speed > 0.05f) {
+        bot->angle = atan2(bot->velocity.y, bot->velocity.x);
+    }
+}
 
-        float dx = robot.position.x - closest_dangers[i]->position.x;
-        float dy = robot.position.y - closest_dangers[i]->position.y;
-        float dist = sqrt(dx * dx + dy * dy);
+void TrainNetworkOffline(int samples) {
+    for (int i = 0; i < samples; i++) {
+        Robot sample_robot;
+        NodeEntity sample_food;
+        NodeEntity sample_danger;
+        double inputs[TEACHER_INPUTS];
+        double expected[TEACHER_OUTPUTS];
 
-        if (dist < 190.0f) {
-            float weight = 2.2f * (1.0f - (dist / 190.0f));
-            add_unit_force(&desired_x, &desired_y, dx, dy, weight);
+        sample_robot.position.x = random_float(30.0f, SIM_AREA_WIDTH - 30.0f);
+        sample_robot.position.y = random_float(30.0f, SCREEN_HEIGHT - 30.0f);
+        sample_robot.angle = random_float(-PI, PI);
+        sample_robot.radius = robot.radius;
+        sample_robot.velocity = (Vector2D){0, 0};
+
+        sample_food.position.x = random_float(40.0f, SIM_AREA_WIDTH - 40.0f);
+        sample_food.position.y = random_float(40.0f, SCREEN_HEIGHT - 40.0f);
+        sample_food.next = NULL;
+
+        sample_danger.position.x = random_float(40.0f, SIM_AREA_WIDTH - 40.0f);
+        sample_danger.position.y = random_float(40.0f, SCREEN_HEIGHT - 40.0f);
+        sample_danger.next = NULL;
+
+        teacher_build_inputs(&sample_robot, &sample_food, &sample_danger, inputs);
+        teacher_calculate_expected(&sample_robot, &sample_food, &sample_danger, SIM_AREA_WIDTH, SCREEN_HEIGHT, expected);
+
+        nn_feedforward(nn, inputs);
+
+        int output_layer_index = nn->num_layers - 1;
+        Layer* output_layer = &nn->layers[output_layer_index];
+        double sample_error = 0.0;
+
+        for (int j = 0; j < TEACHER_OUTPUTS; j++) {
+            double diff = expected[j] - output_layer->neurons[j].value;
+            sample_error += diff * diff;
         }
-    }
 
-    const float wall_range = 90.0f;
-    if (robot.position.x < wall_range) {
-        desired_x += 1.8f * (1.0f - (robot.position.x / wall_range));
+        current_error = sample_error / TEACHER_OUTPUTS;
+        nn_backpropagation(nn, expected, target_lr);
+        epochs_trained++;
     }
-    if (robot.position.x > SIM_AREA_WIDTH - wall_range) {
-        desired_x -= 1.8f * (1.0f - ((SIM_AREA_WIDTH - robot.position.x) / wall_range));
-    }
-    if (robot.position.y < wall_range) {
-        desired_y += 1.8f * (1.0f - (robot.position.y / wall_range));
-    }
-    if (robot.position.y > SCREEN_HEIGHT - wall_range) {
-        desired_y -= 1.8f * (1.0f - ((SCREEN_HEIGHT - robot.position.y) / wall_range));
-    }
-
-    if (fabs(desired_x) < 0.001f && fabs(desired_y) < 0.001f) {
-        return 0.5;
-    }
-
-    float desired_angle = atan2(desired_y, desired_x);
-    float diff_ideal = normalize_angle(desired_angle - robot.angle);
-
-    return 1.0 / (1.0 + exp(-diff_ideal * 3.0f));
 }
 
 // Atualiza a Lógica do Robô
 void UpdateRobot() {
     frames_since_start++;
 
-    int k = nn->architecture[0] / 4; 
-    
-    NodeEntity* closest_foods[32] = {NULL};
-    NodeEntity* closest_dangers[32] = {NULL};
-    
-    int num_foods = list_get_closest_k(foods, robot.position, k, closest_foods);
-    int num_dangers = list_get_closest_k(dangers, robot.position, k, closest_dangers);
+    NodeEntity* closest_food = list_get_closest(foods, robot.position);
+    NodeEntity* closest_danger = list_get_closest(dangers, robot.position);
 
-    if (num_foods > 0 && num_dangers > 0) {
-        
-        int total_inputs = nn->architecture[0];
-        double* inputs = (double*)malloc(total_inputs * sizeof(double));
-        
-        int input_index = 0;
-        for (int i = 0; i < k; i++) {
-            // COMIDAS (Entradas em Coordenadas Polares Egocêntricas)
-            if (i < num_foods && closest_foods[i]) {
-                float dx = closest_foods[i]->position.x - robot.position.x;
-                float dy = closest_foods[i]->position.y - robot.position.y;
-                float dist = sqrt(dx*dx + dy*dy);
-                float angle_to_obj = atan2(dy, dx);
-                float diff = normalize_angle(angle_to_obj - robot.angle);
-                
-                inputs[input_index++] = dist / SIM_AREA_WIDTH;          // Distância Normalizada
-                inputs[input_index++] = (diff / PI) / 2.0f + 0.5f;      // Ângulo Normalizado (0 a 1)
-            } else {
-                inputs[input_index++] = 1.0; // Distancia máxima
-                inputs[input_index++] = 0.5; // Angulo neutro
-            }
-            
-            // PERIGOS
-            if (i < num_dangers && closest_dangers[i]) {
-                float dx = closest_dangers[i]->position.x - robot.position.x;
-                float dy = closest_dangers[i]->position.y - robot.position.y;
-                float dist = sqrt(dx*dx + dy*dy);
-                float angle_to_obj = atan2(dy, dx);
-                float diff = normalize_angle(angle_to_obj - robot.angle);
-                
-                inputs[input_index++] = dist / SIM_AREA_WIDTH;
-                inputs[input_index++] = (diff / PI) / 2.0f + 0.5f;
-            } else {
-                inputs[input_index++] = 1.0;
-                inputs[input_index++] = 0.5;
-            }
-        }
+    if (closest_food && closest_danger) {
+        double inputs[TEACHER_INPUTS];
+        double expected[TEACHER_OUTPUTS];
 
-        // 1. Calcula o gabarito antes de alterar o estado usado como entrada.
-        double expected_steer = calculate_expected_steer(closest_foods, num_foods, closest_dangers, num_dangers);
-        double expected[1] = { expected_steer };
-
-        // 2. Feedforward
+        teacher_build_inputs(&robot, closest_food, closest_danger, inputs);
+        teacher_calculate_expected(&robot, closest_food, closest_danger, SIM_AREA_WIDTH, SCREEN_HEIGHT, expected);
         nn_feedforward(nn, inputs);
-        free(inputs);
-        
-        // Saída Única: Volante (Steering)
+
         int out_layer = nn->num_layers - 1;
-        double out_steer = nn->layers[out_layer].neurons[0].value;
+        double out_x = nn->layers[out_layer].neurons[0].value;
+        double out_y = nn->layers[out_layer].neurons[1].value;
 
-        // Física Não-Holonômica (Carro)
-        float max_turn_rate = 0.25f; // Radianos por frame (Giro mais ágil)
-        float steering = (out_steer - 0.5f) * 2.0f * max_turn_rate;
+        apply_inertia_movement(&robot, out_x, out_y, target_speed);
 
-        // Exploracao inicial: alterna o volante em blocos curtos para evitar
-        // que uma rede ainda aleatoria fique presa em circulos desde o inicio.
-        if (epochs_trained < 350) {
-            int direction = ((frames_since_start / 45) % 2 == 0) ? 1 : -1;
-            float exploration_strength = 1.0f - ((float)epochs_trained / 350.0f);
-            steering += direction * 0.10f * exploration_strength;
-        }
-        
-        robot.angle += steering;
-        robot.angle = normalize_angle(robot.angle);
-        
-        // Freio Mecânico: Um carro de verdade freia para fazer curvas!
-        // Quanto mais o volante está virado (turn_intensity vai de 0 a 1), mais ele reduz a velocidade (até 65%).
-        float turn_intensity = fabs(out_steer - 0.5f) * 2.0f;
-        float actual_speed = target_speed * (1.0f - (turn_intensity * 0.65f));
-        
-        robot.velocity.x = cos(robot.angle) * actual_speed;
-        robot.velocity.y = sin(robot.angle) * actual_speed;
-
-        current_error = pow(expected[0] - out_steer, 2);
-
-        // 3. Treina na hora (Backpropagation) com Margem de Tolerância (Deadzone)
-        // Só atualizamos os pesos se o erro for significativo. Isso previne o robô de viciar (Overfitting).
-        if (current_error > 0.005) {
-            nn_backpropagation(nn, expected, target_lr);
-            epochs_trained++;
-        }
+        current_error = (pow(expected[0] - out_x, 2) + pow(expected[1] - out_y, 2)) / 2.0;
     } else {
-        robot.velocity.x = 0; robot.velocity.y = 0;
+        robot.velocity.x = 0;
+        robot.velocity.y = 0;
     }
 
-    // Aplica movimento
     robot.position.x += robot.velocity.x;
     robot.position.y += robot.velocity.y;
 
-    // Limites da tela
     if (robot.position.x < robot.radius) robot.position.x = robot.radius;
     if (robot.position.x > SIM_AREA_WIDTH - robot.radius) robot.position.x = SIM_AREA_WIDTH - robot.radius;
     if (robot.position.y < robot.radius) robot.position.y = robot.radius;
     if (robot.position.y > SCREEN_HEIGHT - robot.radius) robot.position.y = SCREEN_HEIGHT - robot.radius;
 
-    // Registra rastro
     static int frame_count = 0;
     if (frame_count++ % 5 == 0 && (robot.velocity.x != 0 || robot.velocity.y != 0)) {
         enqueue(trail, robot.position.x, robot.position.y);
     }
 
-    // Colisão com Maçã
     NodeEntity* current_food = foods->head;
     while (current_food != NULL) {
         float dx = current_food->position.x - robot.position.x;
         float dy = current_food->position.y - robot.position.y;
-        if (sqrt(dx*dx + dy*dy) < robot.radius + 10.0f) { 
+        if (sqrt(dx * dx + dy * dy) < robot.radius + 10.0f) {
             NodeEntity* next = current_food->next;
             list_remove_node(foods, current_food);
             list_add(foods, GetRandomValue(50, SIM_AREA_WIDTH - 50), GetRandomValue(50, SCREEN_HEIGHT - 50));
@@ -248,12 +194,11 @@ void UpdateRobot() {
         }
     }
 
-    // Colisão com Dinamite
     NodeEntity* current_danger = dangers->head;
     while (current_danger != NULL) {
         float dx = current_danger->position.x - robot.position.x;
         float dy = current_danger->position.y - robot.position.y;
-        if (sqrt(dx*dx + dy*dy) < robot.radius + 12.0f) { 
+        if (sqrt(dx * dx + dy * dy) < robot.radius + 12.0f) {
             NodeEntity* next = current_danger->next;
             list_remove_node(dangers, current_danger);
             list_add(dangers, GetRandomValue(50, SIM_AREA_WIDTH - 50), GetRandomValue(50, SCREEN_HEIGHT - 50));
@@ -263,12 +208,12 @@ void UpdateRobot() {
         }
     }
 }
-
 int main(void) {
     InitWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "Robo Aprendiz - Rede Neural (Carro)");
     SetTargetFPS(60);
 
     InitSimulation();
+    TrainNetworkOffline(8000);
 
     for(int i=0; i<8; i++) list_add(foods, GetRandomValue(50, SIM_AREA_WIDTH-50), GetRandomValue(50, SCREEN_HEIGHT-50));
     for(int i=0; i<5; i++) list_add(dangers, GetRandomValue(50, SIM_AREA_WIDTH-50), GetRandomValue(50, SCREEN_HEIGHT-50));
@@ -299,28 +244,47 @@ int main(void) {
         }
 
         // === UPDATE ===
-        UpdateRobot();
+        if (learning_mode == LEARNING_BACKPROP) {
+            UpdateRobot();
+        } else {
+            genetic_update(population, foods, dangers, target_speed, SIM_AREA_WIDTH, SCREEN_HEIGHT);
+        }
 
         // === DRAW ===
         BeginDrawing();
         ClearBackground((Color){20, 20, 30, 255});
 
-        draw_trail(trail);
+        if (learning_mode == LEARNING_BACKPROP) {
+            draw_trail(trail);
+        }
         draw_dynamites(dangers);
         draw_apples(foods);
-        
-        int k = nn->architecture[0] / 4;
-        NodeEntity* c_foods[32] = {NULL};
-        NodeEntity* c_dangers[32] = {NULL};
-        list_get_closest_k(foods, robot.position, k, c_foods);
-        list_get_closest_k(dangers, robot.position, k, c_dangers);
-        
-        draw_robot(&robot, c_foods, k, c_dangers, k);
 
-        UI_Clicks clicks = draw_ui(SIM_AREA_WIDTH, SCREEN_WIDTH, SCREEN_HEIGHT, epochs_trained, current_error, foods, dangers, nn, target_inputs, target_layers, target_neurons, target_speed, target_lr);
+        if (learning_mode == LEARNING_BACKPROP) {
+            int k = nn->architecture[0] / 4;
+            NodeEntity* c_foods[32] = {NULL};
+            NodeEntity* c_dangers[32] = {NULL};
+            list_get_closest_k(foods, robot.position, k, c_foods);
+            list_get_closest_k(dangers, robot.position, k, c_dangers);
 
-        if (clicks.input_minus && target_inputs > 4) target_inputs -= 4;
-        if (clicks.input_plus && target_inputs < 32) target_inputs += 4;
+            draw_robot(&robot, c_foods, k, c_dangers, k);
+        } else {
+            draw_genetic_agents(population);
+        }
+
+        UI_Clicks clicks = draw_ui(SIM_AREA_WIDTH, SCREEN_WIDTH, SCREEN_HEIGHT, learning_mode, epochs_trained, current_error, foods, dangers, nn, population, target_inputs, target_layers, target_neurons, target_population, target_speed, target_lr);
+
+        if (clicks.input_minus || clicks.input_plus) target_inputs = TEACHER_INPUTS;
+        if (clicks.mode_backprop) learning_mode = LEARNING_BACKPROP;
+        if (clicks.mode_genetic) learning_mode = LEARNING_GENETIC;
+        if (clicks.population_minus && target_population > GENETIC_MIN_POPULATION) {
+            target_population--;
+            genetic_resize(&population, target_population);
+        }
+        if (clicks.population_plus && target_population < GENETIC_MAX_POPULATION) {
+            target_population++;
+            genetic_resize(&population, target_population);
+        }
         if (clicks.layer_minus && target_layers > 1) target_layers--;
         if (clicks.layer_plus && target_layers < 8) target_layers++;
         if (clicks.neuron_minus && target_neurons > 2) target_neurons--;
@@ -333,21 +297,24 @@ int main(void) {
         if (clicks.restart) {
             nn_free(nn);
             
-            // Monta a nova arquitetura com 1 SAÍDA
+            // Monta a nova arquitetura com 2 saidas: aceleracao X e aceleracao Y.
             int new_arch_size = target_layers + 2;
             int* new_arch = (int*)malloc(new_arch_size * sizeof(int));
-            new_arch[0] = target_inputs; 
+            new_arch[0] = TEACHER_INPUTS;
             for(int i = 1; i <= target_layers; i++) {
                 new_arch[i] = target_neurons;
             }
-            new_arch[new_arch_size - 1] = 1; // 1 Saída!
+            new_arch[new_arch_size - 1] = TEACHER_OUTPUTS;
             
             nn = nn_create(new_arch_size, new_arch);
+            genetic_free(population);
+            population = genetic_create(target_population, new_arch_size, new_arch);
             free(new_arch);
 
             epochs_trained = 0;
             current_error = 0.0;
             frames_since_start = 0;
+            TrainNetworkOffline(8000);
             free_queue(trail);
             trail = create_queue(100);
             

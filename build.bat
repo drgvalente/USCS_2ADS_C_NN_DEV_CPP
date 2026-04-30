@@ -7,7 +7,7 @@ set CFLAGS=-Wall -std=c99 -I include
 set LDFLAGS=-L lib -lraylib -lgdi32 -lwinmm -lopengl32 -pthread
 
 :: Arquivos Fonte
-set SRC=main.c nn.c sim.c neuron.c layer.c train.c draw.c
+set SRC=main.c nn.c sim.c neuron.c layer.c train.c teacher.c genetic.c draw.c
 
 :: Nome do Executavel
 set EXEC=RoboAprendiz.exe

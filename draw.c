@@ -100,8 +100,29 @@ void draw_robot(Robot* robot, NodeEntity** closest_foods, int foods_count, NodeE
     DrawCircle(right_eye.x + cos(angle)*2.0f, right_eye.y + sin(angle)*2.0f, 2, BLACK);
 }
 
-UI_Clicks draw_ui(int sim_area_width, int screen_width, int screen_height, int epochs, double current_error, EntityList* foods, EntityList* dangers, NeuralNetwork* nn, int target_inputs, int target_layers, int target_neurons, float target_speed, float target_lr) {
-    UI_Clicks clicks = {false, false, false, false, false, false, false, false, false, false, false};
+void draw_genetic_agents(GeneticPopulation* population) {
+    if (!population) return;
+
+    for (int i = 0; i < population->size; i++) {
+        Agent* agent = &population->agents[i];
+        Color color = agent->alive ? Fade(SKYBLUE, 0.75f) : Fade(DARKGRAY, 0.35f);
+
+        if (i == population->best_index) {
+            color = agent->alive ? GOLD : ORANGE;
+        }
+
+        DrawCircle(agent->robot.position.x, agent->robot.position.y, agent->robot.radius, color);
+
+        if (agent->alive) {
+            float x2 = agent->robot.position.x + cos(agent->robot.angle) * agent->robot.radius * 1.4f;
+            float y2 = agent->robot.position.y + sin(agent->robot.angle) * agent->robot.radius * 1.4f;
+            DrawLineEx((Vector2){agent->robot.position.x, agent->robot.position.y}, (Vector2){x2, y2}, 2.0f, RAYWHITE);
+        }
+    }
+}
+
+UI_Clicks draw_ui(int sim_area_width, int screen_width, int screen_height, int learning_mode, int epochs, double current_error, EntityList* foods, EntityList* dangers, NeuralNetwork* nn, GeneticPopulation* population, int target_inputs, int target_layers, int target_neurons, int target_population, float target_speed, float target_lr) {
+    UI_Clicks clicks = {false, false, false, false, false, false, false, false, false, false, false, false, false, false, false};
     Vector2 mouse = GetMousePosition();
     bool clicked = IsMouseButtonPressed(MOUSE_LEFT_BUTTON);
 
@@ -114,8 +135,27 @@ UI_Clicks draw_ui(int sim_area_width, int screen_width, int screen_height, int e
     DrawText("Rede Neural", panel_x, y, 22, RAYWHITE); y += 30;
     DrawText("Robo Aprendiz", panel_x, y, 16, GRAY); y += 40;
 
-    DrawText(TextFormat("Epocas: %d", epochs), panel_x, y, 16, SKYBLUE); y += 20;
-    DrawText(TextFormat("Erro: %.4f", current_error), panel_x, y, 16, RED); y += 40;
+    Rectangle btn_backprop = { (float)panel_x, (float)y, 78, 28 };
+    Rectangle btn_genetic = { (float)panel_x + 86, (float)y, 78, 28 };
+    if (CheckCollisionPointRec(mouse, btn_backprop) && clicked) clicks.mode_backprop = true;
+    if (CheckCollisionPointRec(mouse, btn_genetic) && clicked) clicks.mode_genetic = true;
+
+    DrawRectangleRec(btn_backprop, learning_mode == LEARNING_BACKPROP ? BLUE : DARKGRAY);
+    DrawRectangleRec(btn_genetic, learning_mode == LEARNING_GENETIC ? BLUE : DARKGRAY);
+    DrawText("Backprop", panel_x + 8, y + 7, 12, RAYWHITE);
+    DrawText("Genetico", panel_x + 94, y + 7, 12, RAYWHITE);
+    y += 42;
+
+    if (learning_mode == LEARNING_BACKPROP) {
+        DrawText(TextFormat("Epocas: %d", epochs), panel_x, y, 16, SKYBLUE); y += 20;
+        DrawText(TextFormat("Erro: %.4f", current_error), panel_x, y, 16, RED); y += 30;
+    } else if (population) {
+        DrawText(TextFormat("Geracao: %d", population->generation), panel_x, y, 16, SKYBLUE); y += 20;
+        DrawText(TextFormat("Vivos: %d/%d", population->alive_count, population->size), panel_x, y, 16, RAYWHITE); y += 20;
+        DrawText(TextFormat("Melhor: %.0f", population->best_fitness), panel_x, y, 16, GOLD); y += 20;
+        DrawText(TextFormat("Media: %.0f", population->average_fitness), panel_x, y, 16, GRAY); y += 20;
+        DrawText(TextFormat("Comidas: %d", population->best_foods), panel_x, y, 16, GREEN); y += 30;
+    }
 
     // ==========================================
     // Controles de Configuração da Rede
@@ -161,6 +201,20 @@ UI_Clicks draw_ui(int sim_area_width, int screen_width, int screen_height, int e
     DrawText("+", n_plus.x + 6, n_plus.y + 4, 20, RAYWHITE);
     y += 35;
 
+    if (learning_mode == LEARNING_GENETIC) {
+        Rectangle p_minus = { (float)panel_x, (float)y, 25, 25 };
+        Rectangle p_plus = { (float)panel_x + 140, (float)y, 25, 25 };
+        if (CheckCollisionPointRec(mouse, p_minus) && clicked) clicks.population_minus = true;
+        if (CheckCollisionPointRec(mouse, p_plus) && clicked) clicks.population_plus = true;
+
+        DrawRectangleRec(p_minus, CheckCollisionPointRec(mouse, p_minus) ? GRAY : DARKGRAY);
+        DrawText("-", p_minus.x + 8, p_minus.y + 4, 20, RAYWHITE);
+        DrawText(TextFormat("%d Robos", target_population), panel_x + 35, y + 4, 16, RAYWHITE);
+        DrawRectangleRec(p_plus, CheckCollisionPointRec(mouse, p_plus) ? GRAY : DARKGRAY);
+        DrawText("+", p_plus.x + 6, p_plus.y + 4, 20, RAYWHITE);
+        y += 35;
+    }
+
     // Spinner: Velocidade
     Rectangle s_minus = { (float)panel_x, (float)y, 25, 25 };
     Rectangle s_plus = { (float)panel_x + 140, (float)y, 25, 25 };
@@ -174,18 +228,20 @@ UI_Clicks draw_ui(int sim_area_width, int screen_width, int screen_height, int e
     DrawText("+", s_plus.x + 6, s_plus.y + 4, 20, RAYWHITE);
     y += 35;
 
-    // Spinner: Learning Rate
-    Rectangle lr_minus = { (float)panel_x, (float)y, 25, 25 };
-    Rectangle lr_plus = { (float)panel_x + 140, (float)y, 25, 25 };
-    if (CheckCollisionPointRec(mouse, lr_minus) && clicked) clicks.lr_minus = true;
-    if (CheckCollisionPointRec(mouse, lr_plus) && clicked) clicks.lr_plus = true;
-    
-    DrawRectangleRec(lr_minus, CheckCollisionPointRec(mouse, lr_minus) ? GRAY : DARKGRAY);
-    DrawText("-", lr_minus.x + 8, lr_minus.y + 4, 20, RAYWHITE);
-    DrawText(TextFormat("LR: %.3f", target_lr), panel_x + 35, y + 4, 16, RAYWHITE);
-    DrawRectangleRec(lr_plus, CheckCollisionPointRec(mouse, lr_plus) ? GRAY : DARKGRAY);
-    DrawText("+", lr_plus.x + 6, lr_plus.y + 4, 20, RAYWHITE);
-    y += 35;
+    if (learning_mode == LEARNING_BACKPROP) {
+        // Spinner: Learning Rate
+        Rectangle lr_minus = { (float)panel_x, (float)y, 25, 25 };
+        Rectangle lr_plus = { (float)panel_x + 140, (float)y, 25, 25 };
+        if (CheckCollisionPointRec(mouse, lr_minus) && clicked) clicks.lr_minus = true;
+        if (CheckCollisionPointRec(mouse, lr_plus) && clicked) clicks.lr_plus = true;
+
+        DrawRectangleRec(lr_minus, CheckCollisionPointRec(mouse, lr_minus) ? GRAY : DARKGRAY);
+        DrawText("-", lr_minus.x + 8, lr_minus.y + 4, 20, RAYWHITE);
+        DrawText(TextFormat("LR: %.3f", target_lr), panel_x + 35, y + 4, 16, RAYWHITE);
+        DrawRectangleRec(lr_plus, CheckCollisionPointRec(mouse, lr_plus) ? GRAY : DARKGRAY);
+        DrawText("+", lr_plus.x + 6, lr_plus.y + 4, 20, RAYWHITE);
+        y += 35;
+    }
 
     // Botão Recomeçar
     Rectangle btn_restart = { (float)panel_x, (float)y, 165, 30 };
@@ -200,8 +256,18 @@ UI_Clicks draw_ui(int sim_area_width, int screen_width, int screen_height, int e
     // ==========================================
     // Desenho da Rede Neural
     // ==========================================
+    if (learning_mode == LEARNING_GENETIC) {
+        DrawText("Evolucao:", panel_x, y, 16, RAYWHITE); y += 24;
+        DrawText("Azul: agente vivo", panel_x, y, 12, SKYBLUE); y += 18;
+        DrawText("Dourado: melhor atual", panel_x, y, 12, GOLD); y += 18;
+        DrawText("Cinza: morreu", panel_x, y, 12, GRAY); y += 18;
+        DrawText("A rede do melhor muda", panel_x, y, 12, GRAY); y += 16;
+        DrawText("a cada geracao.", panel_x, y, 12, GRAY); y += 16;
+        return clicks;
+    }
+
     DrawText("Arquitetura Viva:", panel_x, y, 16, RAYWHITE); y += 20;
-    
+
     if (nn) {
         int nn_draw_x = panel_x + 15;
         int nn_draw_y = y;
