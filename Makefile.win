@@ -4,14 +4,14 @@
 CPP      = g++.exe -D__DEBUG__
 CC       = gcc.exe -D__DEBUG__
 WINDRES  = windres.exe
-OBJ      = main.o nn.o sim.o
-LINKOBJ  = main.o nn.o sim.o
+OBJ      = main.o nn.o sim.o layer.o train.o draw.o
+LINKOBJ  = main.o nn.o sim.o layer.o train.o draw.o
 LIBS     = -L"C:/Program Files (x86)/Dev-Cpp/MinGW64/lib" -L"C:/Program Files (x86)/Dev-Cpp/MinGW64/x86_64-w64-mingw32/lib" -static-libgcc -L"lib" -lraylib -lgdi32 -lwinmm -lopengl32 -pthread -g3
 INCS     = -I"C:/Program Files (x86)/Dev-Cpp/MinGW64/include" -I"C:/Program Files (x86)/Dev-Cpp/MinGW64/x86_64-w64-mingw32/include" -I"C:/Program Files (x86)/Dev-Cpp/MinGW64/lib/gcc/x86_64-w64-mingw32/4.9.2/include" -I"include"
 CXXINCS  = -I"C:/Program Files (x86)/Dev-Cpp/MinGW64/include" -I"C:/Program Files (x86)/Dev-Cpp/MinGW64/x86_64-w64-mingw32/include" -I"C:/Program Files (x86)/Dev-Cpp/MinGW64/lib/gcc/x86_64-w64-mingw32/4.9.2/include" -I"C:/Program Files (x86)/Dev-Cpp/MinGW64/lib/gcc/x86_64-w64-mingw32/4.9.2/include/c++" -I"include"
 BIN      = C_NN.exe
-CXXFLAGS = $(CXXINCS) -g3
-CFLAGS   = $(INCS) -g3
+CXXFLAGS = $(CXXINCS) -g3 -std=c99
+CFLAGS   = $(INCS) -g3 -std=c99
 RM       = rm.exe -f
 
 .PHONY: all all-before all-after clean clean-custom
@@ -32,3 +32,12 @@ nn.o: nn.c
 
 sim.o: sim.c
 	$(CC) -c sim.c -o sim.o $(CFLAGS)
+
+layer.o: layer.c
+	$(CC) -c layer.c -o layer.o $(CFLAGS)
+
+train.o: train.c
+	$(CC) -c train.c -o train.o $(CFLAGS)
+
+draw.o: draw.c
+	$(CC) -c draw.c -o draw.o $(CFLAGS)
